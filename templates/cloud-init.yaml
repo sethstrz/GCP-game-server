@@ -1,0 +1,93 @@
+#cloud-config
+
+write_files:
+  - path: /var/lib/cloud/scripts/idle-monitor.sh
+    permissions: "0755"
+    content: |
+      #!/bin/bash
+      
+      IDLE_MINUTES=${idle_shutdown_minutes}
+      MIN_UPTIME_MINUTES=${minimum_uptime_minutes}
+      GAME_PORT=${game_port}
+      CONTAINER_NAME="${game_name}-server"
+      
+      if [[ "$IDLE_MINUTES" -eq 0 ]]; then
+        echo "Idle shutdown disabled"
+        exit 0
+      fi
+      
+      IDLE_THRESHOLD=$((IDLE_MINUTES * 60))
+      MIN_UPTIME=$((MIN_UPTIME_MINUTES * 60))
+      IDLE_SECONDS=0
+      CHECK_INTERVAL=30
+      
+      echo "Idle monitor started - shutdown after $IDLE_MINUTES min idle, min uptime $MIN_UPTIME_MINUTES min"
+      
+      while true; do
+        sleep $CHECK_INTERVAL
+        
+        UPTIME=$(awk '{print int($1)}' /proc/uptime)
+        
+        if [[ "$UPTIME" -lt "$MIN_UPTIME" ]]; then
+          echo "Uptime: $((UPTIME / 60))m - waiting for minimum uptime"
+          IDLE_SECONDS=0
+          continue
+        fi
+        
+        CONNECTIONS=$(ss -tn state established "( sport = :$GAME_PORT )" 2>/dev/null | grep -c "ESTAB" || echo "0")
+        [[ "$CONNECTIONS" == "0" ]] && CONNECTIONS=$(netstat -tn 2>/dev/null | grep ":$GAME_PORT " | grep -c "ESTABLISHED" || echo "0")
+        
+        if [[ "$CONNECTIONS" -gt 0 ]]; then
+          echo "Active connections ($CONNECTIONS) - resetting idle timer"
+          IDLE_SECONDS=0
+        else
+          IDLE_SECONDS=$((IDLE_SECONDS + CHECK_INTERVAL))
+          REMAINING=$((IDLE_THRESHOLD - IDLE_SECONDS))
+          echo "No connections - idle $((IDLE_SECONDS / 60))m, shutdown in $((REMAINING / 60))m"
+          
+          if [[ "$IDLE_SECONDS" -ge "$IDLE_THRESHOLD" ]]; then
+            echo "IDLE THRESHOLD REACHED - SHUTTING DOWN"
+            docker stop "$CONTAINER_NAME" 2>/dev/null || true
+            sleep 5
+            poweroff
+          fi
+        fi
+      done
+
+  - path: /var/lib/cloud/scripts/startup.sh
+    permissions: "0755"
+    content: |
+      #!/bin/bash
+      set -e
+      
+      echo "=== Game Server Startup ==="
+      
+      DATA_DIR="/mnt/stateful_partition/gamedata"
+      CONTAINER_NAME="${game_name}-server"
+      GAME_PORT=${game_port}
+      
+      mkdir -p "$DATA_DIR"
+      echo "Using data directory: $DATA_DIR"
+      
+      docker pull ${game_image}
+      docker stop "$CONTAINER_NAME" 2>/dev/null || true
+      docker rm "$CONTAINER_NAME" 2>/dev/null || true
+      
+      docker run -d \
+        --name "$CONTAINER_NAME" \
+        --restart unless-stopped \
+        -p "$GAME_PORT:${game_container_port}/${game_protocol}" \
+        -v "$DATA_DIR:${game_data_path}" \
+%{ for key, value in game_environment ~}
+        -e "${key}=${value}" \
+%{ endfor ~}
+        ${game_image}
+      
+      echo "Game server started on port $GAME_PORT!"
+      
+      nohup /var/lib/cloud/scripts/idle-monitor.sh > /var/log/idle-monitor.log 2>&1 &
+      
+      echo "=== Startup complete ==="
+
+runcmd:
+  - /var/lib/cloud/scripts/startup.sh
